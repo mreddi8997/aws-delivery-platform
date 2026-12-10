@@ -7,7 +7,7 @@ variable "aws_region" {
 variable "petclinic_ami_name" {
   description = "Name of the prebuilt Petclinic AMI in the current AWS account."
   type        = string
-  default     = "petclinic_app"
+  default     = "petclinic_lab"
 }
 
 variable "instance_type" {
