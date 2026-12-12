@@ -1,4 +1,5 @@
 data "aws_ami" "petclinic_lab" {
+  count       = var.ami_id == null ? 1 : 0
   most_recent = true
   owners      = [var.aws_account_id]
 
@@ -61,7 +62,7 @@ locals {
 
 resource "aws_launch_template" "petclinic_app" {
   name_prefix            = "petclinic-app-"
-  image_id               = data.aws_ami.petclinic_lab.id
+  image_id               = var.ami_id == null ? data.aws_ami.petclinic_lab[0].id : var.ami_id
   instance_type          = var.instance_type
   vpc_security_group_ids = [var.petclinic_sg]
   user_data              = base64encode("#cloud-config\n${jsonencode(local.cloud_config)}")
@@ -75,10 +76,19 @@ resource "aws_launch_template" "petclinic_app" {
     http_endpoint = "enabled"
     http_tokens   = "required"
   }
+
+  dynamic "tag_specifications" {
+    for_each = length(var.instance_tags) == 0 ? [] : [var.instance_tags]
+
+    content {
+      resource_type = "volume"
+      tags          = tag_specifications.value
+    }
+  }
 }
 
 resource "aws_autoscaling_group" "petclinic_app_asg" {
-  name                      = "petclinic_app_asg"
+  name                      = var.asg_name
   desired_capacity          = var.desired_capacity
   max_size                  = var.max_size
   min_size                  = var.min_size
@@ -89,18 +99,22 @@ resource "aws_autoscaling_group" "petclinic_app_asg" {
 
   launch_template {
     id      = aws_launch_template.petclinic_app.id
-    version = aws_launch_template.petclinic_app.default_version
+    version = var.use_default_launch_template_version ? "$Default" : aws_launch_template.petclinic_app.default_version
   }
 
   lifecycle {
-    # Instance Refresh owns the ASG's active release version after creation.
+    # Preserve the numbered version selected by the primary release pipeline.
     ignore_changes = [launch_template[0].version]
   }
 
-  tag {
-    key                 = "Name"
-    value               = "petclinic_app_instance"
-    propagate_at_launch = true
+  dynamic "tag" {
+    for_each = merge({ Name = "petclinic_app_instance" }, var.instance_tags)
+
+    content {
+      key                 = tag.key
+      value               = tag.value
+      propagate_at_launch = true
+    }
   }
 
   depends_on = [
