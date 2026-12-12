@@ -1,0 +1,201 @@
+name: Deploy Petclinic DR Standby
+
+on:
+  workflow_call:
+    inputs:
+      apply:
+        description: Apply the saved standby plan
+        type: boolean
+        default: false
+      ami_id:
+        description: Optional tested Canada AMI ID to use for this run
+        type: string
+        default: ""
+      aws_account_id:
+        description: Expected AWS account for the DR roles and state bucket
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-petclinic-dr-standby
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+    working-directory: infra/dr
+
+env:
+  DR_REGION: ca-central-1
+  TF_VERSION: "1.10.0"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_PAGER: ""
+
+jobs:
+  plan:
+    name: Plan Canada standby
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: petclinic-dr
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+      state_bucket: ${{ steps.save.outputs.state_bucket }}
+      plan_uri: ${{ steps.save.outputs.plan_uri }}
+      plan_sha256: ${{ steps.save.outputs.plan_sha256 }}
+
+    steps:
+      - name: Checkout planned commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Authenticate planning role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.DR_REGION }}
+          allowed-account-ids: ${{ inputs.aws_account_id }}
+          role-session-name: petclinic-dr-plan-${{ github.run_id }}
+
+      - name: Initialize the Canada backend and validate
+        env:
+          DR_STATE_BUCKET: ${{ vars.DR_TF_STATE_BUCKET }}
+          DR_ACCOUNT_ID: ${{ inputs.aws_account_id }}
+        run: |
+          : "${DR_STATE_BUCKET:?Set the repository variable DR_TF_STATE_BUCKET}"
+          bucket_region="$(aws s3api get-bucket-location --bucket "$DR_STATE_BUCKET" \
+            --expected-bucket-owner "$DR_ACCOUNT_ID" --query LocationConstraint --output text)"
+          if [[ "$bucket_region" != "$DR_REGION" ]]; then
+            echo "::error::DR_TF_STATE_BUCKET must be in $DR_REGION."
+            exit 1
+          fi
+          terraform init -lockfile=readonly -backend-config="bucket=$DR_STATE_BUCKET"
+          terraform validate -no-color
+
+      - name: Load standby inputs
+        env:
+          TERRAFORM_TFVARS_JSON: ${{ vars.TERRAFORM_TFVARS_JSON }}
+          DR_AMI_ID: ${{ inputs.ami_id }}
+        run: |
+          vars_json="$TERRAFORM_TFVARS_JSON"
+          if [[ -z "$vars_json" ]]; then
+            vars_json='{}'
+          fi
+          if ! jq -e 'type == "object" and (.dr_db_instance_identifier == null) and ((.dr_desired_capacity // 0) == 0)' \
+            <<< "$vars_json" >/dev/null; then
+            echo "::error::Supply a Terraform JSON object with no restored database and zero standby capacity."
+            exit 1
+          fi
+          jq --arg ami "$DR_AMI_ID" \
+            'if $ami == "" then . else .dr_ami_id = $ami end' \
+            <<< "$vars_json" > github-actions.auto.tfvars.json
+
+      - name: Check standby and generate saved plan
+        id: plan
+        run: |
+          bash verify-standby.sh
+          result=0
+          terraform plan -lock-timeout=5m -no-color -detailed-exitcode -out=tfplan \
+            -var=dr_desired_capacity=0 || result=$?
+          case "$result" in
+            0) echo "has_changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has_changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$result" ;;
+          esac
+
+      - name: Save the reviewed plan to private S3
+        id: save
+        env:
+          DR_STATE_BUCKET: ${{ vars.DR_TF_STATE_BUCKET }}
+          HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
+        run: |
+          plan_uri="s3://$DR_STATE_BUCKET/pipeline-plans/petclinic-dr/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$GITHUB_SHA/tfplan"
+          plan_sha256="$(sha256sum tfplan | cut -d ' ' -f 1)"
+          aws s3 cp tfplan "$plan_uri" --only-show-errors
+          {
+            printf 'state_bucket=%s\n' "$DR_STATE_BUCKET"
+            printf 'plan_uri=%s\n' "$plan_uri"
+            printf 'plan_sha256=%s\n' "$plan_sha256"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf '### Canada Central DR standby plan\n\n'
+            printf -- '- Commit: %s\n- Changes: %s\n- Desired capacity: 0\n' "$GITHUB_SHA" "$HAS_CHANGES"
+            printf -- '- Plan location: %s\n- SHA-256: %s\n\n' "$plan_uri" "$plan_sha256"
+            printf 'Review the Check standby and generate saved plan step before approving apply.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Apply Canada standby
+    needs: plan
+    if: github.ref == 'refs/heads/main' && inputs.apply && needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    environment: petclinic-dr-apply
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout planned commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Authenticate apply role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.DR_REGION }}
+          allowed-account-ids: ${{ inputs.aws_account_id }}
+          role-session-name: petclinic-dr-apply-${{ github.run_id }}
+          role-duration-seconds: 3600
+
+      - name: Initialize the planned backend
+        env:
+          DR_STATE_BUCKET: ${{ needs.plan.outputs.state_bucket }}
+        run: terraform init -lockfile=readonly -backend-config="bucket=$DR_STATE_BUCKET"
+
+      - name: Verify and apply the approved standby plan
+        env:
+          PLAN_URI: ${{ needs.plan.outputs.plan_uri }}
+          PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+        run: |
+          aws s3 cp "$PLAN_URI" tfplan --only-show-errors
+          printf '%s  tfplan\n' "$PLAN_SHA256" | sha256sum --check -
+          bash verify-standby.sh
+          terraform apply -lock-timeout=5m -no-color tfplan
+
+      - name: Verify standby and record DNS handoff
+        run: |
+          bash verify-standby.sh --require-present
+          aws elbv2 wait load-balancer-available --names petclinic-dr-alb
+          terraform output -json dr_alb | jq -r '
+            "### Canada Central ALB ready",
+            "",
+            "- ALB DNS name: \(.dns_name)",
+            "- ALB canonical hosted zone ID: \(.canonical_zone_id)",
+            "- Target group ARN: \(.target_group_arn)",
+            "- ASG minimum and desired capacity: 0"
+          ' >> "$GITHUB_STEP_SUMMARY"
