@@ -33,6 +33,27 @@ data "aws_iam_policy_document" "petclinic" {
   }
 
   dynamic "statement" {
+    for_each = var.database_secret_kms_key_arn == null ? [] : [var.database_secret_kms_key_arn]
+
+    content {
+      actions   = ["kms:Decrypt"]
+      resources = [statement.value]
+
+      condition {
+        test     = "StringEquals"
+        variable = "kms:ViaService"
+        values   = ["secretsmanager.${var.aws_region}.${data.aws_partition.current.dns_suffix}"]
+      }
+
+      condition {
+        test     = "StringEquals"
+        variable = "kms:EncryptionContext:SecretARN"
+        values   = [var.database_secret_arn]
+      }
+    }
+  }
+
+  dynamic "statement" {
     for_each = var.release_bucket_name == null ? [] : [var.release_bucket_name]
 
     content {
@@ -40,7 +61,6 @@ data "aws_iam_policy_document" "petclinic" {
       resources = ["arn:${data.aws_partition.current.partition}:s3:::${statement.value}/${var.release_artifact_prefix}*"]
     }
   }
-
 }
 
 resource "aws_iam_role_policy" "petclinic" {
