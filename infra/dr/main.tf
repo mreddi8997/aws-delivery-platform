@@ -11,7 +11,7 @@ locals {
 
   database_address = one(data.aws_db_instance.restored[*].address)
   database_jdbc_url = local.database_address == null ? null : (
-    "jdbc:postgresql://${local.database_address]/${local.database_name}?sslmode=verify-full&sslrootcert=/run/petclinic-db/rds-ca.pem"
+    "jdbc:postgresql://${local.database_address}/${local.database_name}?sslmode=verify-full&sslrootcert=/run/petclinic-db/rds-ca.pem"
   )
   application_secret_arn = one(concat(
     aws_secretsmanager_secret.application[*].arn,

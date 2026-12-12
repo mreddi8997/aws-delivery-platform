@@ -21,6 +21,16 @@ terraform -chdir=infra/dr apply standby.tfplan
 
 Review the plan for `petclinic-dr-asg` at desired capacity `0`. The empty target group is expected during standby. Record the `dr_alb` output for the DNS cutover. An AMI lookup happens during planning. The ASG uses `$Default`, which Terraform updates when it changes the launch template. Already-running instances require a separate rollout to pick up a new image.
 
+## Deploy standby from GitHub Actions
+
+[Petclinic DR Standby](../../.github/workflows/terraform-petclinic-dr.yml) calls the [reusable standby workflow](../../.github/workflows/reusable-petclinic-dr-standby.yml). Both jobs run from `main` against `infra/dr` and the Canada Central backend. The plan sets desired capacity to `0`. The workflow checks the live ASG before planning and immediately before applying so it stops if DR is active or instances are still draining.
+
+1. Set the repository Actions variable `DR_TF_STATE_BUCKET` to the existing Canada Central bucket name. The backend uses `terraform-backend-mohit/dr/terraform.tfstate` and its `.tflock` companion key. The workflow saves plans under `pipeline-plans/petclinic-dr/` in the same private bucket.
+2. Create GitHub environments `petclinic-dr` and `petclinic-dr-apply`. Restrict them to `main` and configure required reviewers for `petclinic-dr-apply`. Set an `AWS_ROLE_ARN` variable in each environment for its IAM role.
+3. Trust GitHub's OIDC provider with audience `sts.amazonaws.com` and the exact repository-and-environment subject for each role. For this repository's immutable subject format, use `repo:mreddi8997@222082449/aws-delivery-platform@1444684641:environment:petclinic-dr` for plan and the same subject ending in `environment:petclinic-dr-apply` for apply. The plan role needs infrastructure reads, `s3:GetBucketLocation`, state reads and locking, and permission to write plans. The apply role needs infrastructure deployment permissions, state reads and writes and locking, and permission to read saved plans.
+4. Optionally set `TERRAFORM_TFVARS_JSON` in `petclinic-dr` to a JSON object with settings such as `dr_alb_certificate_arn`, `dr_application_secret_arn`, and `dr_ami_id`. Use AWS resource identifiers in this variable and store credential values in Secrets Manager. The optional `ami_id` workflow input takes precedence over `dr_ami_id` for that run.
+5. Run **Actions → Petclinic DR Standby → Run workflow**. Leave **apply** unchecked to inspect the plan, or enable it to apply the saved plan after review. The apply job verifies the plan checksum, then confirms the ASG is at zero and the ALB is available. Use the ALB DNS name and canonical hosted zone ID in the run summary when you configure the Route 53 A alias and health checks.
+
 ## Manual failover
 
 1. **Declare failover and fence the primary writers.** Stop or isolate Ohio app writes, workers, and scheduled jobs. Record the latest completed Canada recovery point and its source snapshot time to estimate the data loss window. Record the outage start time separately for RTO.
